@@ -1,0 +1,572 @@
+
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手势控制粒子交互 (Hand Gesture Particles)</title>
+    
+    <!-- 引入 MediaPipe Hands 和 Camera Utils -->
+    <!-- 注意：这里使用 jsdelivr CDN 加载必要的库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #050505; /* 深色背景 */
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+
+        /* 全屏 Canvas */
+        #canvas-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* 用于 MediaPipe 输入的视频元素 (隐藏) */
+        #input-video {
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 0;
+            display: none; /* 不需要显示原始视频流 */
+        }
+
+        /* 左上角状态面板 */
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(5px);
+            padding: 15px;
+            border-radius: 8px;
+            border-left: 4px solid #00d2ff;
+            color: white;
+            pointer-events: none; /* 让鼠标穿透，不影响交互 */
+            min-width: 200px;
+        }
+
+        #ui-panel h2 {
+            margin: 0 0 10px 0;
+            font-size: 18px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        .status-item {
+            margin-bottom: 5px;
+            font-size: 14px;
+        }
+
+        .highlight {
+            color: #00d2ff;
+            font-weight: bold;
+        }
+
+        /* 右下角使用说明 */
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            z-index: 10;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+            color: #ccc;
+            font-size: 12px;
+            line-height: 1.6;
+            pointer-events: none;
+        }
+
+        #loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #000;
+            z-index: 999;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            flex-direction: column;
+            transition: opacity 0.5s;
+        }
+        
+        .loader {
+            border: 4px solid #333;
+            border-top: 4px solid #00d2ff;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+            margin-bottom: 15px;
+        }
+
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <!-- 加载遮罩 -->
+    <div id="loading-overlay">
+        <div class="loader"></div>
+        <div id="loading-text">正在初始化 MediaPipe 模型，请允许摄像头权限...</div>
+    </div>
+
+    <!-- UI 面板 -->
+    <div id="ui-panel">
+        <h2>系统状态</h2>
+        <div class="status-item">摄像头: <span id="cam-status" class="highlight">初始化中...</span></div>
+        <div class="status-item">手势识别: <span id="gesture-status" class="highlight">无</span></div>
+        <div class="status-item">粒子模式: <span id="mode-status" class="highlight">自由流动 (Free)</span></div>
+        <div class="status-item">粒子数量: <span id="particle-count">0</span></div>
+    </div>
+
+    <!-- 使用说明 -->
+    <div id="instructions">
+        <strong>操作指南：</strong><br>
+        🖐️ <b>张开手掌</b>：粒子爆发 (Explosion)<br>
+        👌 <b>捏合手指</b> (拇指+食指)：粒子漩涡 (Swirl)<br>
+        👋 <b>快速挥手</b>：改变粒子风向 (Wind)<br>
+        👐 <b>双手靠近</b>：凝聚成爱心形状 (Shape)<br>
+        ⚪ <b>双手分开</b>：返回自由模式
+    </div>
+
+    <!-- 核心 Canvas -->
+    <canvas id="canvas-container"></canvas>
+    
+    <!-- 原始视频源 -->
+    <video id="input-video"></video>
+
+<script>
+/**
+ * 配置参数 (CONFIG)
+ * 可以在这里调整粒子效果和手势阈值
+ */
+const CONFIG = {
+    particleCount: 800,       // 粒子总数 (根据性能调整: 500-1500)
+    baseSpeed: 2,             // 粒子基础速度
+    colors: [                 // 粒子颜色调色板
+        'rgba(0, 210, 255, 0.8)', // 青色
+        'rgba(58, 123, 213, 0.8)', // 蓝色
+        'rgba(255, 255, 255, 0.9)', // 白色
+        'rgba(255, 0, 100, 0.8)'   // 红色 (用于特殊模式)
+    ],
+    gestures: {
+        pinchThreshold: 0.05,     // 捏合判定的距离阈值 (归一化坐标)
+        swipeSpeedThreshold: 15,  // 挥手速度阈值 (像素/帧)
+        twoHandJoinThreshold: 0.25 // 双手靠近判定阈值
+    },
+    canvas: {
+        drag: 0.95,           // 摩擦力 (0-1)
+        gravity: 0.05         // 重力影响
+    }
+};
+
+/**
+ * 全局状态管理 (STATE)
+ */
+const state = {
+    isCameraRunning: false,
+    mode: 'free',          // 当前模式: 'free', 'explode', 'swirl', 'shape', 'wind'
+    handLandmarks: [],     // 存储最新的手部关键点
+    gestureName: 'None',   // 当前识别到的手势名称
+    interactionTarget: { x: 0, y: 0 }, // 交互中心点 (如捏合点、手掌中心)
+    windForce: { x: 0, y: 0 }, // 挥手产生的风力
+    shapePoints: []        // 形状模式下的目标点集 (如心形)
+};
+
+// Canvas 上下文
+const canvas = document.getElementById('canvas-container');
+const ctx = canvas.getContext('2d');
+let width, height;
+
+// 形状数据预计算 (爱心)
+function initShapePoints() {
+    state.shapePoints = [];
+    const points = CONFIG.particleCount;
+    for (let i = 0; i < points; i++) {
+        // 参数方程生成心形
+        // t 从 0 到 2*PI
+        const t = (i / points) * Math.PI * 2;
+        // 心形公式
+        let x = 16 * Math.pow(Math.sin(t), 3);
+        let y = -(13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+        
+        // 缩放和平移到屏幕中心
+        // 初始只有相对坐标，稍后在update里结合屏幕尺寸计算
+        state.shapePoints.push({ nx: x, ny: y });
+    }
+}
+
+/**
+ * 1. 粒子系统 (Particle System)
+ */
+class Particle {
+    constructor() {
+        this.reset();
+    }
+
+    reset() {
+        this.x = Math.random() * width;
+        this.y = Math.random() * height;
+        this.vx = (Math.random() - 0.5) * CONFIG.baseSpeed;
+        this.vy = (Math.random() - 0.5) * CONFIG.baseSpeed;
+        this.radius = Math.random() * 2 + 1;
+        this.color = CONFIG.colors[Math.floor(Math.random() * (CONFIG.colors.length - 1))]; // 默认不选红色
+        this.life = Math.random() * 100 + 100;
+        this.targetX = null;
+        this.targetY = null;
+    }
+
+    update(index) {
+        // --- 模式行为逻辑 ---
+        
+        // 1. 爆发模式 (手掌张开)
+        if (state.mode === 'explode') {
+            const dx = this.x - state.interactionTarget.x;
+            const dy = this.y - state.interactionTarget.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            
+            // 如果粒子在爆发中心附近，给一个向外的强力
+            if (dist < 300) {
+                const force = (300 - dist) / 300;
+                this.vx += (dx / dist) * force * 2;
+                this.vy += (dy / dist) * force * 2;
+                this.color = CONFIG.colors[3]; // 变红
+            }
+        } 
+        
+        // 2. 漩涡模式 (捏合)
+        else if (state.mode === 'swirl') {
+            const dx = this.x - state.interactionTarget.x;
+            const dy = this.y - state.interactionTarget.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            
+            // 简单的旋转物理：添加切向力 + 向心力
+            if (dist > 10) {
+                this.vx += -(dy / dist) * 1.5; // 切向
+                this.vy += (dx / dist) * 1.5;
+                this.vx -= (dx / dist) * 0.5;  // 向心
+                this.vy -= (dy / dist) * 0.5;
+            }
+        }
+
+        // 3. 挥手风力模式 (Swipe)
+        else if (state.mode === 'wind') {
+            this.vx += state.windForce.x * 0.2; // 施加风力
+            this.vy += state.windForce.y * 0.1;
+        }
+
+        // 4. 形状模式 (双人/双手)
+        else if (state.mode === 'shape') {
+            // 计算当前屏幕中心的心形坐标
+            const p = state.shapePoints[index % state.shapePoints.length];
+            // 缩放因子
+            const scale = Math.min(width, height) / 40; 
+            const targetX = width / 2 + p.nx * scale;
+            const targetY = height / 2 + p.ny * scale;
+
+            // 缓动飞向目标
+            this.vx += (targetX - this.x) * 0.05;
+            this.vy += (targetY - this.y) * 0.05;
+            this.vx *= 0.8; // 强阻尼防止过冲
+            this.vy *= 0.8;
+            this.color = CONFIG.colors[3]; // 变红
+        }
+
+        // 5. 自由模式 (默认)
+        else {
+            // 稍微加点布朗运动或Perlin噪音的模拟
+            this.vx += (Math.random() - 0.5) * 0.2;
+            this.vy += (Math.random() - 0.5) * 0.2;
+            
+            // 颜色慢慢变回默认
+            if(Math.random() > 0.95) this.color = CONFIG.colors[Math.floor(Math.random() * 2)];
+        }
+
+        // --- 物理更新 ---
+        this.vx *= CONFIG.canvas.drag;
+        this.vy *= CONFIG.canvas.drag;
+
+        this.x += this.vx;
+        this.y += this.vy;
+
+        // --- 边界处理 ---
+        if (state.mode !== 'shape') {
+            if (this.x < 0) this.x = width;
+            if (this.x > width) this.x = 0;
+            if (this.y < 0) this.y = height;
+            if (this.y > height) this.y = 0;
+        }
+    }
+
+    draw() {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fillStyle = this.color;
+        ctx.fill();
+    }
+}
+
+// 粒子管理器
+const particles = [];
+function initParticles() {
+    particles.length = 0;
+    for (let i = 0; i < CONFIG.particleCount; i++) {
+        particles.push(new Particle());
+    }
+    // 更新UI
+    document.getElementById('particle-count').innerText = CONFIG.particleCount;
+}
+
+/**
+ * 2. 手势识别引擎 (Gesture Logic)
+ * 接收 MediaPipe 的 landmarks，输出交互状态
+ */
+
+// 辅助：计算两点距离
+function getDistance(p1, p2) {
+    return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+}
+
+// 辅助：历史位置记录 (用于挥手检测)
+let handHistory = []; 
+
+function detectGestures(results) {
+    const hands = results.multiHandLandmarks;
+    
+    // 默认重置
+    let detectedMode = 'free';
+    let detectedGesture = 'None';
+    
+    if (hands.length > 0) {
+        // --- 坐标转换 ---
+        // MediaPipe x 坐标对于自拍模式通常是镜像的，但 Canvas 绘制时我们需要对应
+        // 这里做一个镜像翻转的映射，以便用户的左手对应屏幕左边
+        // hand.x (0~1). ScreenX = (1 - hand.x) * width
+        
+        // --- 双手逻辑 ---
+        if (hands.length === 2) {
+            const h1 = hands[0];
+            const h2 = hands[1];
+            // 计算两只手腕的距离
+            const dist = getDistance(h1[0], h2[0]); // 0 是 Wrist 索引
+            
+            if (dist < CONFIG.gestures.twoHandJoinThreshold) {
+                detectedMode = 'shape';
+                detectedGesture = 'Two Hands Join';
+            } else {
+                // 双手分开时，优先响应第一只手的手势
+                detectedGesture = 'Two Hands Apart';
+            }
+        }
+
+        // --- 单手逻辑 (如果还没被双手逻辑覆盖) ---
+        if (detectedMode !== 'shape') {
+            const hand = hands[0]; // 主要使用第一只识别到的手
+            
+            // 1. 获取关键点
+            const thumbTip = hand[4];
+            const indexTip = hand[8];
+            const middleTip = hand[12];
+            const ringTip = hand[16];
+            const pinkyTip = hand[20];
+            const wrist = hand[0];
+            const palmCenter = { x: hand[9].x, y: hand[9].y }; // 中指根部作为掌心近似
+
+            // 屏幕坐标 (镜像处理)
+            const screenX = (1 - palmCenter.x) * width;
+            const screenY = palmCenter.y * height;
+            
+            state.interactionTarget = { x: screenX, y: screenY };
+
+            // 2. 捏合检测 (Pinch)
+            const pinchDist = getDistance(thumbTip, indexTip);
+            
+            // 3. 手掌张开检测 (Open Palm)
+            // 逻辑：指尖到手腕的距离 > 指节到手腕的距离 (手指伸直)
+            // 简单版本：判断手指是否都在手掌上方且分散
+            const isFingersExtended = (
+                getDistance(indexTip, wrist) > getDistance(hand[5], wrist) * 1.5 &&
+                getDistance(middleTip, wrist) > getDistance(hand[9], wrist) * 1.5 &&
+                getDistance(ringTip, wrist) > getDistance(hand[13], wrist) * 1.5 &&
+                getDistance(pinkyTip, wrist) > getDistance(hand[17], wrist) * 1.5
+            );
+
+            // 4. 挥手检测 (Swipe)
+            // 记录最近 10 帧的 X 坐标
+            handHistory.push({ x: screenX, time: Date.now() });
+            if (handHistory.length > 10) handHistory.shift();
+            
+            let swipeVelocity = 0;
+            if (handHistory.length > 2) {
+                const oldest = handHistory[0];
+                const newest = handHistory[handHistory.length - 1];
+                // 计算速度 (px / ms) * factor
+                swipeVelocity = (newest.x - oldest.x) / (newest.time - oldest.time) * 100;
+            }
+
+            // --- 决策树 ---
+            if (Math.abs(swipeVelocity) > CONFIG.gestures.swipeSpeedThreshold) {
+                detectedMode = 'wind';
+                detectedGesture = swipeVelocity > 0 ? 'Swipe Right' : 'Swipe Left';
+                state.windForce = { x: swipeVelocity, y: 0 };
+            } else if (pinchDist < CONFIG.gestures.pinchThreshold) {
+                detectedMode = 'swirl';
+                detectedGesture = 'Pinch';
+                // 捏合时，中心点设为拇指和食指中间
+                const pinchX = (1 - (thumbTip.x + indexTip.x)/2) * width;
+                const pinchY = (thumbTip.y + indexTip.y)/2 * height;
+                state.interactionTarget = { x: pinchX, y: pinchY };
+            } else if (isFingersExtended) {
+                detectedMode = 'explode';
+                detectedGesture = 'Open Palm';
+            } else {
+                detectedMode = 'free';
+                detectedGesture = 'Idle';
+            }
+        }
+    } else {
+        detectedMode = 'free';
+        detectedGesture = 'No Hand';
+        handHistory = []; // 清空历史
+    }
+
+    // 更新全局状态
+    // 为了平滑过渡，如果瞬间丢失识别，可以加个简单的防抖，这里直接更新
+    state.mode = detectedMode;
+    state.gestureName = detectedGesture;
+    
+    // 更新 UI
+    document.getElementById('gesture-status').innerText = state.gestureName;
+    document.getElementById('mode-status').innerText = state.mode.toUpperCase();
+}
+
+/**
+ * 3. MediaPipe 初始化
+ */
+async function initCamera() {
+    const videoElement = document.getElementById('input-video');
+    const statusElement = document.getElementById('cam-status');
+    const loadingOverlay = document.getElementById('loading-overlay');
+    const loadingText = document.getElementById('loading-text');
+
+    // 实例化 Hands
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+
+    hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    hands.onResults((results) => {
+        state.handLandmarks = results.multiHandLandmarks;
+        detectGestures(results);
+    });
+
+    // 实例化 Camera
+    try {
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        await camera.start();
+        
+        // 成功启动
+        statusElement.innerText = "运行中 (Active)";
+        statusElement.style.color = "#00ff00";
+        state.isCameraRunning = true;
+        loadingOverlay.style.opacity = 0;
+        setTimeout(() => loadingOverlay.style.display = 'none', 500);
+
+    } catch (error) {
+        console.error(error);
+        statusElement.innerText = "失败/拒绝 (Failed)";
+        statusElement.style.color = "red";
+        loadingText.innerText = "无法访问摄像头或浏览器不支持 WebGL。\n交互将自动降级为演示模式。";
+        // 即使摄像头失败，移除遮罩让用户看粒子
+        setTimeout(() => {
+            loadingOverlay.style.opacity = 0;
+            setTimeout(() => loadingOverlay.style.display = 'none', 500);
+        }, 2000);
+    }
+}
+
+/**
+ * 4. 主渲染循环 (Render Loop)
+ */
+function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width;
+    canvas.height = height;
+    initShapePoints(); // 重新计算形状坐标以适应屏幕
+}
+
+function loop() {
+    // 1. 清除画布 (带拖尾效果)
+    ctx.fillStyle = 'rgba(5, 5, 5, 0.3)'; // 不完全清除，留下轨迹
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. 更新并绘制所有粒子
+    for (let i = 0; i < particles.length; i++) {
+        particles[i].update(i);
+        particles[i].draw();
+    }
+
+    // 3. (可选) 绘制手势识别的调试点
+    // 如果你想看到手的位置，可以取消下面的注释
+    /*
+    if (state.handLandmarks.length > 0) {
+        ctx.fillStyle = 'yellow';
+        const p = state.interactionTarget;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 10, 0, Math.PI*2);
+        ctx.fill();
+    }
+    */
+
+    requestAnimationFrame(loop);
+}
+
+// 启动入口
+window.onload = function() {
+    resize();
+    window.addEventListener('resize', resize);
+    
+    initShapePoints();
+    initParticles();
+    
+    // 启动渲染循环
+    loop();
+
+    // 尝试启动摄像头
+    initCamera();
+};
+
+</script>
+</body>
+</html>
